@@ -1,0 +1,14 @@
+# Only GitHub Actions: Cargo dependencies are bumped by hand, because a new version may
+# raise the MSRV (DECISIONS #44) and every dependency needs a DECISIONS.md row.
+# Advisories for Cargo dependencies are caught by cargo-deny in CI.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci

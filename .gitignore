@@ -2,9 +2,8 @@
 **/*.rs.bk
 *.pdb
 
-# Fuzzing artifacts (corpus is committed, crashes are not)
-/fuzz/target
-/fuzz/artifacts
+# Fuzzing: fuzz/.gitignore keeps target, corpus, artifacts and coverage out of git.
+# The nightly corpus lives in the Actions cache (.github/workflows/nightly.yml).
 
 # IDE
 .idea/

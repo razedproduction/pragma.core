@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/razedproduction/pragma.core/security/advisories/new
+    about: Report a soundness or memory-safety problem privately, not in a public issue.
+  - name: API documentation
+    url: https://docs.rs/pragma_core
+    about: The rustdoc, including the "Integrating into an engine" guide.
