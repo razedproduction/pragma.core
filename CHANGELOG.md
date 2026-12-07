@@ -7,6 +7,22 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 ### Added
 
 - `pragma_jobs`: `Spawner::is_stopped`, whether the pool's workers have exited for good.
+- Benches: `parallel_for`/`parallel_reduce` over 4096 elements against rayon, also in the CI
+  bench gate.
+
+### Changed
+
+- `pragma_jobs`: `parallel_for`, `parallel_for_chunks` and `parallel_reduce` split the range of
+  chunks recursively through `join` instead of spawning a boxed task per chunk: no allocation per
+  chunk, and the work reaches the workers in log-depth (DECISIONS #48). The chunk boundaries and
+  the in-order `combine` are unchanged, so results are the same. When several chunks panic, the
+  returned error is now always the one of the lowest chunk. `PoolStats::executed` counts the
+  queued `join` branches of a call (chunks − 1) instead of one task per chunk.
+- `pragma_jobs`: sleeping workers are tracked in a lock-free bitmask instead of a mutex-guarded
+  list; the lowest-indexed sleeper is woken first (DECISIONS #49).
+- `pragma_graph`: `TaskContext::read`/`write` reach a resource by a slot index resolved once per
+  set of resource types instead of a `HashMap` lookup per call; adding or removing a resource type
+  makes the next `run` resolve again (DECISIONS #50).
 
 ### Fixed
 
