@@ -448,6 +448,81 @@ fn deep_ladder_does_not_grow_the_stack() {
     }
 }
 
+/// The worst case for stack depth: graph forks (`MAX_FORK_DEPTH`) and `parallel_*` splits
+/// (`MAX_SPLIT_DEPTH`) are limited by separate counters, so one thread can hold both at once. A
+/// ladder whose every task nests `parallel_for` past the split limit fits in 1 MiB stacks (the
+/// Windows main-thread default), both on the workers and on the thread that runs the frame.
+/// Measured on Windows: debug needs more than 256 KiB and fits in 512 KiB, release fits in
+/// 256 KiB, so 1 MiB leaves at least 2× headroom.
+#[test]
+fn deep_ladder_with_nested_parallel_for_fits_a_small_stack() {
+    const LAYERS: usize = 300;
+    const NESTING: usize = 8;
+    const STACK: usize = 1 << 20;
+
+    /// 64 chunks of one element: 6 split levels per call. Only chunk 0 nests, and it runs on the
+    /// calling thread at the bottom of the split's left spine, so every nesting level adds a whole
+    /// split to the same stack: 8 levels ask for 54 split levels, past the limit of 32.
+    fn nested(pool: &ThreadPool, level: usize) -> usize {
+        let mut items = [0_u8; 64];
+        let total = AtomicUsize::new(0);
+        pool.parallel_for_chunks(&mut items, Grain::Fixed(1), |offset, _| {
+            let inner = if offset == 0 && level > 0 {
+                nested(pool, level - 1)
+            } else {
+                0
+            };
+            total.fetch_add(1 + inner, Ordering::Relaxed);
+        })
+        .unwrap();
+        total.into_inner()
+    }
+
+    let mut g = FrameGraph::builder();
+    let count = Arc::new(AtomicUsize::new(0));
+    for layer in 0..LAYERS {
+        for side in ["a", "b"] {
+            let count = Arc::clone(&count);
+            g.task(
+                format!("{side}{layer}"),
+                |t| {
+                    if layer == 0 {
+                        t
+                    } else {
+                        t.after(format!("a{}", layer - 1))
+                            .after(format!("b{}", layer - 1))
+                    }
+                },
+                move |ctx: &TaskContext<'_>| {
+                    count.fetch_add(nested(ctx.pool(), NESTING), Ordering::Relaxed);
+                },
+            );
+        }
+    }
+    let mut graph = g.build().unwrap();
+    for workers in [1, 4] {
+        let pool = ThreadPool::new(
+            PoolConfig::default()
+                .with_workers(workers)
+                .with_stack_size(Some(STACK)),
+        )
+        .unwrap();
+        count.store(0, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(STACK)
+                .spawn_scoped(s, || graph.run(&pool, &mut Resources::new()).unwrap())
+                .unwrap()
+                .join()
+                .unwrap();
+        });
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            LAYERS * 2 * 64 * (NESTING + 1)
+        );
+    }
+}
+
 #[test]
 fn wide_graph_on_one_worker() {
     let mut g = FrameGraph::builder();
