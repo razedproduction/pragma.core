@@ -72,6 +72,29 @@ impl Spawner {
         self.shared.upgrade().is_some_and(|s| !s.is_shutdown())
     }
 
+    /// Whether the pool has stopped for good: its workers have exited, so no task will run anymore,
+    /// including the ones that were still draining after [`is_alive`](Self::is_alive) turned
+    /// `false`. An executor on top of the pool uses this to give up on tasks that would need
+    /// one more run.
+    ///
+    /// A pool dropped from inside one of its own tasks does not join that worker; it counts as
+    /// stopped only once every other reference to it is gone.
+    ///
+    /// ```
+    /// use pragma_jobs::{PoolConfig, ThreadPool};
+    ///
+    /// let pool = ThreadPool::new(PoolConfig::default().with_workers(1))?;
+    /// let spawner = pool.spawner();
+    /// assert!(!spawner.is_stopped());
+    /// drop(pool);
+    /// assert!(spawner.is_stopped());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.shared.upgrade().is_none_or(|s| s.is_stopped())
+    }
+
     /// Whether the current thread is doing this pool's work: it is one of its workers or an external
     /// thread inside `scope`/`join`/[`JobHandle::join`](crate::JobHandle::join) (for example the main
     /// thread during a graph frame). A blocking wait here would delay the frame or hang the pool.

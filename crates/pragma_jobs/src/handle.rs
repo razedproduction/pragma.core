@@ -67,7 +67,9 @@ impl<T> JobHandle<T> {
     pub fn join(self) -> Result<T, JobError> {
         let shared = &self.shared;
         enter(shared, || {
-            self.state.done.wait_while_helping(|| help_once(shared));
+            self.state
+                .done
+                .wait_while_helping(|| help_once(shared, true));
         });
         self.state
             .result

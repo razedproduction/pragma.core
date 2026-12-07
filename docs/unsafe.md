@@ -89,7 +89,7 @@ closed and has the rights to query and change the thread's information.
 | # | Call | Invariant | Who guarantees it | Checked by |
 |---|---|---|---|---|
 | 1 | `pthread_setname_np(pthread_self(), c)` | a C string of ≤ 16 bytes including the nul | truncation to 15 bytes at a character boundary, `CString::new` | OS test (Linux CI) |
-| 2 | `gettid` | no preconditions | — | OS test |
+| 2 | `syscall(SYS_gettid)` | no arguments, no preconditions (the raw syscall: the glibc `gettid` wrapper needs glibc ≥ 2.30) | — | OS test |
 | 3 | `setpriority(PRIO_PROCESS, tid, nice)` | only the current thread's `nice` changes | `tid()` of the current thread | OS test |
 | 4 | `*__errno_location() = 0` | the pointer to the current thread's errno is valid | glibc | OS test |
 | 5 | `getpriority` | read-only; −1 is told apart from an error by errno | errno reset in 4 | OS test |

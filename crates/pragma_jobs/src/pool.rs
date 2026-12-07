@@ -400,6 +400,11 @@ impl Shared {
         self.shutdown.load(Ordering::SeqCst)
     }
 
+    /// The pool's `Drop` has joined every worker: nothing will run anymore.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
     /// Pushes a detached task if the pool still accepts work; otherwise drops it
     /// (see [`Spawner::spawn_detached`](crate::Spawner::spawn_detached)).
     pub(crate) fn push_detached(self: &Arc<Self>, job: Job, priority: Priority) -> bool {
@@ -619,9 +624,18 @@ where
 }
 
 /// Runs one unit of someone else's work, if there is any (help-while-wait).
-pub(crate) fn help_once(shared: &Arc<Shared>) -> bool {
+///
+/// `background`: whether a worker may pick a `Background` task. Waiting for a `JobHandle` needs
+/// it (the awaited task may itself be a background one, and on a single worker nobody else would
+/// run it). A `scope` wait must not: its tasks are never in the background queue, and a long
+/// bake picked up here would hold the scope, and the frame with it, until the bake ends.
+pub(crate) fn help_once(shared: &Arc<Shared>, background: bool) -> bool {
     if let Some(worker) = current_worker_of(shared) {
-        return worker.run_one();
+        return if background {
+            worker.run_one()
+        } else {
+            worker.run_one_foreground()
+        };
     }
     match shared.find_external() {
         Some((job, priority)) => {
@@ -718,6 +732,22 @@ impl WorkerCtx {
         self.find_background()
     }
 
+    /// Like [`find`](Self::find), without `Background` (see [`help_once`]). A separate copy
+    /// rather than a flag on `find`, so the worker's hot loop keeps its code: with a flag there,
+    /// `spawn/pragma_scope_1000` was 12-21% slower on the Linux bench gate.
+    fn find_foreground(&self) -> Option<Found> {
+        for lane in Lane::ALL {
+            if let Some(job) = self.find_in_lane(lane) {
+                return Some(Found {
+                    job,
+                    priority: lane.priority(),
+                    background_slot: false,
+                });
+            }
+        }
+        None
+    }
+
     fn find_in_lane(&self, lane: Lane) -> Option<Job> {
         let local = self.local.get(lane);
         if let Some(job) = local.pop() {
@@ -798,6 +828,15 @@ impl WorkerCtx {
 
     fn run_one(&self) -> bool {
         let Some(found) = self.find() else {
+            return false;
+        };
+        self.run_found(found);
+        true
+    }
+
+    /// Like [`run_one`](Self::run_one), without `Background` (see [`help_once`]).
+    fn run_one_foreground(&self) -> bool {
+        let Some(found) = self.find_foreground() else {
             return false;
         };
         self.run_found(found);
@@ -910,7 +949,9 @@ impl WorkerCtx {
 
     /// One step of waiting for a stolen `join` branch: help, spin or sleep.
     fn wait_step(&self, latch: &JoinLatch<'_>, backoff: &Backoff) {
-        if self.run_one() {
+        // No background work here: a stolen `join` branch is never in the background queue, and
+        // a long background task would delay the return from `join` (see `help_once`).
+        if self.run_one_foreground() {
             backoff.reset();
         } else if !backoff.is_completed() {
             backoff.snooze();

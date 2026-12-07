@@ -21,7 +21,8 @@ const UNBLOCK: &str = "unblock";
 ///
 /// Cheap to clone (`Arc`); a clone can be captured in a future to spawn subtasks.
 /// The executor does not keep the pool alive: once the pool stops, unfinished tasks are cancelled
-/// ([`AsyncError::Cancelled`]). Dropping the last clone cancels blocking tasks not yet taken and
+/// ([`AsyncError::Cancelled`]). A task parked on an outside event is cancelled when it is next
+/// woken or when its handle is next checked, whichever comes first. Dropping the last clone cancels blocking tasks not yet taken and
 /// waits for the running ones (synchronous I/O cannot be interrupted).
 ///
 /// ```
@@ -213,7 +214,7 @@ impl Executor {
             .blocking
             .submit(|schedule| async_task::spawn(future, schedule))
         {
-            Ok(task) => AsyncHandle::running(task.fallible(), spawner),
+            Ok(task) => AsyncHandle::blocking(task.fallible(), spawner),
             Err(error) => AsyncHandle::ready(Err(error), spawner),
         }
     }

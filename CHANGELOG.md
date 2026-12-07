@@ -4,6 +4,24 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Added
+
+- `pragma_jobs`: `Spawner::is_stopped`, whether the pool's workers have exited for good.
+
+### Fixed
+
+- `pragma_graph`: a deep graph whose layers each release several tasks at once (a "ladder")
+  overflowed the stack: every fork nested a `join`. Past 32 nested forks on a thread, ready tasks
+  are now spawned into the frame's scope (this path allocates; shallower graphs still do not).
+- `pragma_jobs`: a worker waiting in `scope`, `join` or `parallel_for` no longer picks up a
+  `Background` task, which could hold the wait, and the frame, until a long bake finished.
+  Waiting on a `JobHandle` still helps with background work.
+- `pragma_async`: a `spawn_async` task parked on an event that never comes is now cancelled once
+  the pool has stopped: `AsyncHandle::wait` returns `AsyncError::Cancelled` instead of hanging,
+  and `poll_ready`/`is_finished` report it too.
+- `pragma_sys` (Linux): the thread id comes from `syscall(SYS_gettid)` instead of the glibc
+  `gettid` wrapper, which exists only since glibc 2.30.
+
 ## [1.0.0] — 2026-10-14
 
 The first stable release (DECISIONS #47). The public API is the one reviewed in 0.6.0; from now on

@@ -1,6 +1,9 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
+use std::time::Duration;
 
 use async_task::FallibleTask;
 use pragma_jobs::Spawner;
@@ -8,6 +11,23 @@ use pragma_jobs::Spawner;
 use crate::AsyncError;
 
 pub(crate) type TaskOutput<T> = Result<T, AsyncError>;
+
+/// How often a blocked [`AsyncHandle::wait`] looks at whether the pool has stopped: nobody wakes
+/// the waiter of a task that is parked on an event which never comes.
+const STOP_RECHECK: Duration = Duration::from_millis(10);
+
+/// Wakes the thread blocked in [`AsyncHandle::wait`].
+struct ThreadWaker(Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
 
 enum State<T> {
     /// The task is running (or its result has not been taken from `async-task` yet).
@@ -48,6 +68,9 @@ enum State<T> {
 pub struct AsyncHandle<T> {
     state: State<T>,
     spawner: Spawner,
+    /// The task runs on the pool workers (`spawn_async`), not in the blocking pool: once the pool
+    /// has stopped, nobody is left to poll it.
+    on_pool: bool,
 }
 
 // The handle does not project pinning into `T`: the result is only moved out.
@@ -62,10 +85,21 @@ impl<T> std::fmt::Debug for AsyncHandle<T> {
 }
 
 impl<T> AsyncHandle<T> {
+    /// A task on the pool workers (`spawn_async`).
     pub(crate) fn running(task: FallibleTask<TaskOutput<T>>, spawner: Spawner) -> Self {
         Self {
             state: State::Running(task),
             spawner,
+            on_pool: true,
+        }
+    }
+
+    /// A task in the blocking pool (`unblock`): it does not depend on the pool workers.
+    pub(crate) fn blocking(task: FallibleTask<TaskOutput<T>>, spawner: Spawner) -> Self {
+        Self {
+            state: State::Running(task),
+            spawner,
+            on_pool: false,
         }
     }
 
@@ -73,6 +107,7 @@ impl<T> AsyncHandle<T> {
         Self {
             state: State::Ready(result),
             spawner,
+            on_pool: false,
         }
     }
 
@@ -81,7 +116,10 @@ impl<T> AsyncHandle<T> {
     #[must_use]
     pub fn is_finished(&self) -> bool {
         match &self.state {
-            State::Running(task) => task.is_finished(),
+            // A stopped pool finishes its tasks by cancellation (see `poll_inner`).
+            State::Running(task) => {
+                task.is_finished() || (self.on_pool && self.spawner.is_stopped())
+            }
             State::Ready(_) | State::Taken => true,
         }
     }
@@ -133,6 +171,9 @@ impl<T> AsyncHandle<T> {
     /// would delay the frame, and on a single worker it would hang the pool. A loading screen
     /// between frames is an example of a valid use.
     ///
+    /// If the pool stops while the task is still waiting for something (it would need the workers
+    /// to continue), the wait ends with [`AsyncError::Cancelled`] instead of hanging.
+    ///
     /// ```
     /// use pragma_async::{AsyncConfig, Executor};
     /// use pragma_jobs::{PoolConfig, ThreadPool};
@@ -144,11 +185,20 @@ impl<T> AsyncHandle<T> {
     /// assert!(config.contains("fullscreen"));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn wait(self) -> Result<T, AsyncError> {
+    pub fn wait(mut self) -> Result<T, AsyncError> {
         if self.spawner.in_pool_context() {
             return Err(AsyncError::WouldBlock);
         }
-        futures_lite::future::block_on(self)
+        let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(result) = self.poll_inner(&mut cx) {
+                return result;
+            }
+            // Normally the task's completion unparks us; the timeout is only for a stopped pool,
+            // which `poll_inner` then reports as cancellation.
+            thread::park_timeout(STOP_RECHECK);
+        }
     }
 
     /// Lets go of the task: it runs to completion without a handle, and its result is discarded.
@@ -159,8 +209,14 @@ impl<T> AsyncHandle<T> {
     }
 
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<TaskOutput<T>> {
+        // Read before the poll: a task that finished while the pool was draining is then seen as
+        // finished, not as cancelled.
+        let abandoned = self.on_pool && self.spawner.is_stopped();
         let result = match &mut self.state {
             State::Running(task) => match Pin::new(task).poll(cx) {
+                // The workers are gone and the task is not done: it is parked on a waker that can
+                // no longer schedule it. Dropping the task below cancels it and frees its future.
+                Poll::Pending if abandoned => Err(AsyncError::Cancelled),
                 Poll::Pending => return Poll::Pending,
                 // `None`: the `Runnable` was dropped without completing, i.e. cancellation.
                 Poll::Ready(output) => output.unwrap_or(Err(AsyncError::Cancelled)),

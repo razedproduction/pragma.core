@@ -256,6 +256,40 @@ fn pool_shutdown_cancels_waiting_tasks_without_hang() {
     );
 }
 
+/// A task parked on an event that never comes is not woken by anyone after the pool stops:
+/// the handle itself has to notice the stop, otherwise `wait` hangs and the future leaks.
+#[test]
+fn pool_shutdown_cancels_tasks_parked_on_an_outside_event() {
+    let (pool, exec) = setup(1, AsyncConfig::default());
+    let drops = DropCounter::default();
+    let spawn_parked = || {
+        let token = drops.token();
+        let (started_tx, started) = mpsc::channel();
+        let handle = exec.spawn_async(async move {
+            let _token = token;
+            started_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        started.recv().unwrap();
+        handle
+    };
+    let waited = spawn_parked();
+    let mut polled = spawn_parked();
+    assert_eq!(polled.poll_ready(), None);
+    assert!(!polled.is_finished());
+    // A blocking task does not depend on the workers and outlives the pool.
+    let (go, go_rx) = mpsc::channel::<()>();
+    let blocking = exec.unblock(move || go_rx.recv().is_ok());
+
+    drop(pool);
+    assert!(polled.is_finished());
+    assert_eq!(polled.poll_ready(), Some(Err(AsyncError::Cancelled)));
+    assert_eq!(waited.wait(), Err(AsyncError::Cancelled));
+    wait_until("parked futures are dropped", || drops.get() == 2);
+    go.send(()).unwrap();
+    assert_eq!(blocking.wait(), Ok(true));
+}
+
 #[test]
 fn unblock_panic_becomes_error() {
     let (_pool, exec) = setup(1, AsyncConfig::default());

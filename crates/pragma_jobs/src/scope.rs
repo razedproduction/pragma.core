@@ -209,7 +209,7 @@ impl ThreadPool {
                         })
                     }))
                 },
-                || help_once(shared),
+                || help_once(shared, false),
             )
         });
         match body {
