@@ -7,9 +7,9 @@
 
 use loom::sync::Arc;
 use loom::sync::Mutex;
-use loom::sync::atomic::{AtomicUsize, Ordering};
+use loom::sync::atomic::{AtomicUsize, Ordering, fence};
 use loom::thread;
-use pragma_sync::__private::{ArrivalCounter, Parker, StackJob, join_on_stack};
+use pragma_sync::__private::{ArrivalCounter, IdleSet, Parker, StackJob, join_on_stack};
 use pragma_sync::{AtomicCounter, CountLatch};
 
 #[test]
@@ -180,5 +180,64 @@ fn counter_increment_while_waiting() {
         counter.wait();
         assert_eq!(counter.get(), 0);
         t.join().unwrap();
+    });
+}
+
+#[test]
+fn idle_set_sleeper_never_misses_task() {
+    // The pool's sleep/wakeup protocol (`WorkerCtx::sleep` <-> `Shared::notify_one`) on the
+    // `IdleSet`: the worker inserts its bit, fences and rechecks the queue before parking; the
+    // pusher publishes a task, fences and claims a sleeper with `pop`. Either the worker sees the
+    // task, or the pusher sees the bit and unparks it: a deadlock here is a lost wakeup.
+    loom::model(|| {
+        let idle = Arc::new(IdleSet::new(1));
+        let queued = Arc::new(AtomicUsize::new(0));
+        let parker = Parker::new();
+        let unparker = parker.unparker();
+        let pusher = {
+            let (idle, queued) = (Arc::clone(&idle), Arc::clone(&queued));
+            thread::spawn(move || {
+                queued.store(1, Ordering::SeqCst);
+                fence(Ordering::SeqCst);
+                if !idle.is_empty()
+                    && let Some(0) = idle.pop()
+                {
+                    unparker.unpark();
+                }
+            })
+        };
+        // The worker loop: announce sleep, recheck, park, leave the set; until the task is seen.
+        loop {
+            idle.insert(0);
+            fence(Ordering::SeqCst);
+            let seen = queued.load(Ordering::SeqCst) == 1;
+            if !seen {
+                parker.park();
+            }
+            idle.remove(0);
+            if seen || queued.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+        }
+        pusher.join().unwrap();
+    });
+}
+
+#[test]
+fn idle_set_concurrent_pushers_claim_a_sleeper_once() {
+    // Two pushers race for one sleeping worker: exactly one `pop` claims it.
+    loom::model(|| {
+        let idle = Arc::new(IdleSet::new(2));
+        idle.insert(1);
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let idle = Arc::clone(&idle);
+                thread::spawn(move || idle.pop())
+            })
+            .collect();
+        let claimed: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(claimed.iter().filter(|c| **c == Some(1)).count(), 1);
+        assert!(claimed.iter().all(|c| matches!(c, None | Some(1))));
+        assert!(idle.is_empty());
     });
 }

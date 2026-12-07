@@ -199,6 +199,91 @@ fn parallel_for_panic_is_reported() {
 }
 
 #[test]
+fn parallel_for_reports_the_lowest_panicking_chunk_after_all_chunks() {
+    // Chunks 3 and 7 panic; every chunk still runs, and the error is chunk 3's whatever the timing.
+    for workers in [1, 4] {
+        let pool = pool(workers);
+        for _ in 0..20 {
+            let finished = AtomicUsize::new(0);
+            let mut v: Vec<usize> = (0..100).collect();
+            let err = pool
+                .parallel_for_chunks(&mut v, Grain::Fixed(10), |offset, _| {
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    if offset == 30 || offset == 70 {
+                        panic!("chunk at {offset}");
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(finished.load(Ordering::SeqCst), 10);
+            let JobError::Panicked { job, message, .. } = err else {
+                panic!("unexpected {err:?}");
+            };
+            assert_eq!(
+                (job.as_str(), message.as_str()),
+                ("parallel_for chunk", "chunk at 30")
+            );
+        }
+    }
+}
+
+#[test]
+fn parallel_chunks_run_with_the_inherited_priority() {
+    let pool = Arc::new(pool(3));
+    // From the main thread: `Frame`, on the calling thread and on thieves alike.
+    let mut seen = vec![None; 64];
+    pool.parallel_for(&mut seen, Grain::Fixed(1), |p| {
+        *p = pragma_jobs::current_priority();
+    })
+    .unwrap();
+    assert!(seen.iter().all(|p| *p == Some(Priority::Frame)), "{seen:?}");
+    assert_eq!(pragma_jobs::current_priority(), None);
+
+    // From a background task: `Normal`, as for its `scope` subtasks.
+    let inner = Arc::clone(&pool);
+    let (chunks, own) = pool
+        .spawn(Priority::Background, move || {
+            let chunks = inner
+                .parallel_reduce(
+                    &[0_u8; 64],
+                    Grain::Fixed(1),
+                    |_, _| vec![pragma_jobs::current_priority()],
+                    |mut a, b| {
+                        a.extend(b);
+                        a
+                    },
+                )
+                .unwrap()
+                .unwrap_or_default();
+            (chunks, pragma_jobs::current_priority())
+        })
+        .join()
+        .unwrap();
+    assert_eq!(chunks, vec![Some(Priority::Normal); 64]);
+    assert_eq!(own, Some(Priority::Background));
+}
+
+#[test]
+fn deeply_nested_parallel_for_completes() {
+    // 4 levels of `parallel_for` over 16 single-element chunks each: 16 split levels on a stack
+    // at most, with 16^4 innermost elements in total.
+    fn level(pool: &ThreadPool, depth: u32, out: &AtomicUsize) {
+        let mut items = [0_u8; 16];
+        pool.parallel_for(&mut items, Grain::Fixed(1), |_| {
+            if depth == 0 {
+                out.fetch_add(1, Ordering::Relaxed);
+            } else {
+                level(pool, depth - 1, out);
+            }
+        })
+        .unwrap();
+    }
+    let pool = pool(4);
+    let count = AtomicUsize::new(0);
+    level(&pool, 3, &count);
+    assert_eq!(count.into_inner(), 16 * 16 * 16 * 16);
+}
+
+#[test]
 fn reduce_is_bitwise_deterministic_across_pools() {
     let data: Vec<f64> = (0..100_000).map(|i| 1.0 / f64::from(i + 1)).collect();
     let sums: Vec<f64> = [1, 2, 4, 7]

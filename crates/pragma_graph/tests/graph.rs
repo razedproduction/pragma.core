@@ -506,3 +506,58 @@ fn dot_and_mermaid_export() {
     assert!(graph.to_dot().contains(r#"label="say \"hi\"""#));
     assert!(graph.to_mermaid().contains("say #quot;hi#quot;"));
 }
+
+/// The graph caches where each resource lives in a `Resources` (DECISIONS #50): switching
+/// storages, adding, removing and re-adding types between frames must always reach the right value.
+#[test]
+fn resource_slots_follow_storage_changes() {
+    struct Extra(u8);
+
+    let mut g = FrameGraph::builder();
+    g.task(
+        "step",
+        |t| t.reads::<Input>().writes::<Audio>(),
+        |ctx| -> Result<(), GraphError> {
+            let input = ctx.read::<Input>()?.0;
+            ctx.write::<Audio>()?.0 += u64::from(input);
+            Ok(())
+        },
+    );
+    let mut graph = g.build().unwrap();
+    let pool = pool(2);
+
+    let mut a = Resources::new();
+    a.insert(Input(1));
+    a.insert(Audio(0));
+    // A different insertion order: the same types live in different slots.
+    let mut b = Resources::new();
+    b.insert(Extra(0));
+    b.insert(Audio(100));
+    b.insert(Input(10));
+
+    for _ in 0..3 {
+        graph.run(&pool, &mut a).unwrap();
+        graph.run(&pool, &mut b).unwrap();
+    }
+    assert_eq!(a.get::<Audio>().map(|v| v.0), Some(3));
+    assert_eq!(b.get::<Audio>().map(|v| v.0), Some(130));
+
+    // Replacing a value keeps the slot; the next frame sees the new value.
+    a.insert(Input(5));
+    graph.run(&pool, &mut a).unwrap();
+    assert_eq!(a.get::<Audio>().map(|v| v.0), Some(8));
+
+    // Removing a declared type is reported, also when the graph had resolved this storage before.
+    let input = a.remove::<Input>().unwrap();
+    assert!(matches!(
+        graph.run(&pool, &mut a),
+        Err(GraphError::MissingResource { ref task, .. }) if task == "step"
+    ));
+    // The freed slot goes to another type, and `Input` comes back in a new one.
+    a.insert(Extra(7));
+    a.insert(input);
+    graph.run(&pool, &mut a).unwrap();
+    assert_eq!(a.get::<Audio>().map(|v| v.0), Some(13));
+    assert_eq!(a.get::<Extra>().map(|v| v.0), Some(7));
+    assert_eq!(b.get::<Extra>().map(|v| v.0), Some(0));
+}

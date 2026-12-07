@@ -296,6 +296,7 @@ impl FrameGraphBuilder {
             .zip(&indegree)
             .map(|((task, successors), &indegree)| Node {
                 ready: successors.iter().map(|_| AtomicUsize::new(0)).collect(),
+                slots: vec![usize::MAX; task.config.access.len()].into_boxed_slice(),
                 name: task.name,
                 access: task.config.access,
                 system: task.system,
@@ -316,6 +317,7 @@ impl FrameGraphBuilder {
             roots,
             remaining,
             required,
+            resolved: None,
         })
     }
 }
@@ -323,6 +325,9 @@ impl FrameGraphBuilder {
 pub(crate) struct Node {
     pub(crate) name: String,
     pub(crate) access: Vec<Access>,
+    /// The `Resources` slot index of each `access` entry, valid for the stamp in
+    /// [`FrameGraph::resolved`].
+    slots: Box<[usize]>,
     system: System,
     /// Direct successors (after transitive reduction), in ascending index order.
     pub(crate) successors: Vec<usize>,
@@ -380,6 +385,8 @@ pub struct FrameGraph {
     remaining: Box<[ArrivalCounter]>,
     /// All resources of the graph and the first task that declared each one.
     required: Vec<(ResourceKey, usize)>,
+    /// The `Resources::stamp` the nodes' slot indices were resolved for (DECISIONS #50).
+    resolved: Option<u64>,
 }
 
 impl std::fmt::Debug for FrameGraph {
@@ -504,18 +511,7 @@ impl FrameGraph {
         let _span = tracing::debug_span!("frame_graph", tasks = self.nodes.len()).entered();
         #[cfg(feature = "puffin")]
         puffin::profile_scope!("frame_graph");
-        for &(key, task) in &self.required {
-            if !resources.contains_key(key) {
-                return Err(GraphError::MissingResource {
-                    task: self
-                        .nodes
-                        .get(task)
-                        .map(|n| n.name.clone())
-                        .unwrap_or_default(),
-                    resource: key.name.to_owned(),
-                });
-            }
-        }
+        self.resolve(resources)?;
         for (counter, node) in self.remaining.iter_mut().zip(&self.nodes) {
             counter.reset(node.indegree);
         }
@@ -539,6 +535,37 @@ impl FrameGraph {
             Some((_, error)) => Err(error),
             None => Ok(()),
         }
+    }
+}
+
+impl FrameGraph {
+    /// Maps every declared resource to its slot in `resources`, once per set of types: while the
+    /// stamp is the one resolved last time, the indices are valid and every resource is present.
+    fn resolve(&mut self, resources: &Resources) -> Result<(), GraphError> {
+        let stamp = resources.stamp();
+        if self.resolved == Some(stamp) {
+            return Ok(());
+        }
+        self.resolved = None;
+        for &(key, task) in &self.required {
+            if resources.slot_index(key).is_none() {
+                return Err(GraphError::MissingResource {
+                    task: self
+                        .nodes
+                        .get(task)
+                        .map(|n| n.name.clone())
+                        .unwrap_or_default(),
+                    resource: key.name.to_owned(),
+                });
+            }
+        }
+        for node in &mut self.nodes {
+            for (access, slot) in node.access.iter().zip(node.slots.iter_mut()) {
+                *slot = resources.slot_index(access.key).unwrap_or(usize::MAX);
+            }
+        }
+        self.resolved = Some(stamp);
+        Ok(())
     }
 }
 
@@ -639,6 +666,7 @@ impl Run<'_> {
         let ctx = TaskContext {
             name: &node.name,
             access: &node.access,
+            slots: &node.slots,
             pool: self.pool,
             resources: self.resources,
         };

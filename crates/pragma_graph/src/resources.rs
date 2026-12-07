@@ -2,6 +2,7 @@ use std::any::{Any, TypeId, type_name};
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 /// A resource key: the type and its name for error messages.
@@ -70,15 +71,40 @@ pub(crate) enum Borrow {
 /// ```
 ///
 /// [`GraphError::BorrowConflict`]: crate::GraphError::BorrowConflict
-#[derive(Default)]
 pub struct Resources {
-    slots: HashMap<TypeId, Slot>,
+    /// Type → index in `slots`. Used by the owner API and when a graph resolves its resources;
+    /// a frame reaches the slots by index (DECISIONS #50).
+    index: HashMap<TypeId, usize>,
+    /// `None`: a removed resource; the index is reused by the next new type.
+    slots: Vec<Option<Slot>>,
+    free: Vec<usize>,
+    /// Unique among all `Resources` of the process and renewed whenever a type is added or
+    /// removed: a graph that resolved its slot indices under this stamp may keep using them.
+    stamp: u64,
+}
+
+/// The source of [`Resources::stamp`] values.
+static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
+
+fn next_stamp() -> u64 {
+    NEXT_STAMP.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Default for Resources {
+    fn default() -> Self {
+        Self {
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            stamp: next_stamp(),
+        }
+    }
 }
 
 impl fmt::Debug for Resources {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Sorted: `HashMap` iteration order is random, and the output must be reproducible.
-        let mut names: Vec<&str> = self.slots.values().map(|s| s.name).collect();
+        // Sorted: the slot order depends on the insertion history, and the output must be reproducible.
+        let mut names: Vec<&str> = self.slots.iter().flatten().map(|s| s.name).collect();
         names.sort_unstable();
         f.debug_struct("Resources").field("types", &names).finish()
     }
@@ -93,17 +119,37 @@ impl Resources {
 
     /// Stores a resource; returns the previous value of this type, if there was one.
     pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) -> Option<T> {
+        // Replacing a value keeps its slot (and the stamp): graphs need not resolve again.
+        if let Some(cell) = self.get_mut::<T>() {
+            return Some(std::mem::replace(cell, value));
+        }
         let slot = Slot {
             name: type_name::<T>(),
             cell: Box::new(RwLock::new(value)),
         };
-        let old = self.slots.insert(TypeId::of::<T>(), slot)?;
-        Self::into_value(old)
+        let index = match self.free.pop() {
+            Some(index) => {
+                if let Some(free) = self.slots.get_mut(index) {
+                    *free = Some(slot);
+                }
+                index
+            }
+            None => {
+                self.slots.push(Some(slot));
+                self.slots.len().saturating_sub(1)
+            }
+        };
+        self.index.insert(TypeId::of::<T>(), index);
+        self.stamp = next_stamp();
+        None
     }
 
     /// Removes a resource and returns it.
     pub fn remove<T: Send + Sync + 'static>(&mut self) -> Option<T> {
-        let old = self.slots.remove(&TypeId::of::<T>())?;
+        let index = self.index.remove(&TypeId::of::<T>())?;
+        self.free.push(index);
+        self.stamp = next_stamp();
+        let old = self.slots.get_mut(index)?.take()?;
         Self::into_value(old)
     }
 
@@ -115,23 +161,29 @@ impl Resources {
     /// Whether there is a resource of type `T`.
     #[must_use]
     pub fn contains<T: 'static>(&self) -> bool {
-        self.slots.contains_key(&TypeId::of::<T>())
+        self.index.contains_key(&TypeId::of::<T>())
     }
 
-    pub(crate) fn contains_key(&self, key: ResourceKey) -> bool {
-        self.slots.contains_key(&key.id)
+    /// The slot index of a resource, for [`read_at`](Self::read_at)/[`write_at`](Self::write_at).
+    pub(crate) fn slot_index(&self, key: ResourceKey) -> Option<usize> {
+        self.index.get(&key.id).copied()
+    }
+
+    /// Identifies this storage and its set of types (see the `stamp` field).
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp
     }
 
     /// Number of resources.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.slots.len()
+        self.index.len()
     }
 
     /// Whether the storage is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.index.is_empty()
     }
 
     /// A resource for reading. Outside a frame (the graph runs only over `&mut Resources`) a slot
@@ -143,30 +195,39 @@ impl Resources {
 
     /// A resource for writing: no locking, via an exclusive reference.
     pub fn get_mut<T: 'static>(&mut self) -> Option<&mut T> {
-        let slot = self.slots.get_mut(&TypeId::of::<T>())?;
+        let index = *self.index.get(&TypeId::of::<T>())?;
+        let slot = self.slots.get_mut(index)?.as_mut()?;
         let cell = slot.cell.downcast_mut::<RwLock<T>>()?;
         Some(cell.get_mut().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn slot<T: 'static>(&self) -> Result<&RwLock<T>, Borrow> {
+    /// The typed slot at `index`. A stale or foreign index cannot reach the wrong data: the
+    /// downcast checks the type, and a mismatch is `Missing`.
+    fn slot_at<T: 'static>(&self, index: usize) -> Result<&RwLock<T>, Borrow> {
         self.slots
-            .get(&TypeId::of::<T>())
+            .get(index)
+            .and_then(Option::as_ref)
             .and_then(Slot::typed::<T>)
             .ok_or(Borrow::Missing)
     }
 
+    fn read<T: 'static>(&self) -> Result<Res<'_, T>, Borrow> {
+        let index = self.index.get(&TypeId::of::<T>()).ok_or(Borrow::Missing)?;
+        self.read_at(*index)
+    }
+
     // Poisoning (a task panicking mid-write) is no reason to panic: that task's error has already
     // been returned from the frame, and whether the data is consistent is for the user to decide.
-    pub(crate) fn read<T: 'static>(&self) -> Result<Res<'_, T>, Borrow> {
-        match self.slot::<T>()?.try_read() {
+    pub(crate) fn read_at<T: 'static>(&self, index: usize) -> Result<Res<'_, T>, Borrow> {
+        match self.slot_at::<T>(index)?.try_read() {
             Ok(guard) => Ok(Res(guard)),
             Err(TryLockError::Poisoned(poisoned)) => Ok(Res(poisoned.into_inner())),
             Err(TryLockError::WouldBlock) => Err(Borrow::Busy),
         }
     }
 
-    pub(crate) fn write<T: 'static>(&self) -> Result<ResMut<'_, T>, Borrow> {
-        match self.slot::<T>()?.try_write() {
+    pub(crate) fn write_at<T: 'static>(&self, index: usize) -> Result<ResMut<'_, T>, Borrow> {
+        match self.slot_at::<T>(index)?.try_write() {
             Ok(guard) => Ok(ResMut(guard)),
             Err(TryLockError::Poisoned(poisoned)) => Ok(ResMut(poisoned.into_inner())),
             Err(TryLockError::WouldBlock) => Err(Borrow::Busy),
@@ -254,14 +315,44 @@ mod tests {
     fn write_excludes_other_borrows() {
         let mut r = Resources::new();
         r.insert(String::from("x"));
-        let w = r.write::<String>().ok().unwrap();
+        let at = r.slot_index(ResourceKey::of::<String>()).unwrap();
+        let w = r.write_at::<String>(at).ok().unwrap();
         assert!(matches!(r.read::<String>(), Err(Borrow::Busy)));
-        assert!(matches!(r.write::<String>(), Err(Borrow::Busy)));
+        assert!(matches!(r.write_at::<String>(at), Err(Borrow::Busy)));
         drop(w);
         let a = r.read::<String>().ok().unwrap();
         let b = r.read::<String>().ok().unwrap();
         assert_eq!(*a, *b);
         assert!(matches!(r.read::<u8>(), Err(Borrow::Missing)));
+        // A wrong type at a valid index is `Missing`, never a foreign value.
+        assert!(matches!(r.read_at::<u8>(at), Err(Borrow::Missing)));
+        assert!(matches!(r.write_at::<String>(at + 1), Err(Borrow::Missing)));
+    }
+
+    #[test]
+    fn stamp_changes_only_with_the_set_of_types() {
+        let mut r = Resources::new();
+        let empty = r.stamp();
+        assert_ne!(Resources::new().stamp(), empty);
+        r.insert(1_u32);
+        let one = r.stamp();
+        assert_ne!(one, empty);
+        let at = r.slot_index(ResourceKey::of::<u32>());
+        assert_eq!(r.insert(2_u32), Some(1));
+        assert_eq!(r.stamp(), one); // a replaced value keeps its slot
+        assert_eq!(r.slot_index(ResourceKey::of::<u32>()), at);
+        r.insert(String::new());
+        assert_eq!(r.remove::<u32>(), Some(2));
+        assert!(r.remove::<u32>().is_none());
+        let removed = r.stamp();
+        assert_ne!(removed, one);
+        // The freed slot is reused by the next new type.
+        r.insert(3_u64);
+        assert_eq!(r.slot_index(ResourceKey::of::<u64>()), at);
+        assert_ne!(r.stamp(), removed);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r.get::<u64>().map(|v| *v), Some(3));
+        assert!(r.get::<u32>().is_none());
     }
 
     #[test]
