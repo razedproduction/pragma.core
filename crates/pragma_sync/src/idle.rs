@@ -57,6 +57,10 @@ impl IdleSet {
     /// Claims one member and removes it from the set: the lowest index, so in a steady state the
     /// same few workers keep getting woken while the rest stay asleep. Two concurrent `pop`s never
     /// return the same index.
+    ///
+    /// The lowest index says nothing about where the worker runs: a topology-aware wakeup (a
+    /// sleeper sharing a cache with the pusher) would have to search the set by core, not take
+    /// the lowest bit.
     pub fn pop(&self) -> Option<usize> {
         for (w, word) in self.words.iter().enumerate() {
             let mut current = word.load(Ordering::SeqCst);

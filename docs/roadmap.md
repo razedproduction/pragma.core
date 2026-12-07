@@ -15,6 +15,7 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 | M4 | 0.4.0 | Observability and tuning | ✅ |
 | M5 | 0.5.0 | Hardening: determinism, fuzz, bench gate, semver | ✅ (M5a is PR #8, M5b is PR #9; landed in `main` as a single squash, #8) |
 | M6 | 1.0.0 | Stable API, publication | ✅ (M6a: API review, 0.6.0; M6b: documentation in English; M6c: rustdoc and the embedding section; M6d: MSRV and versioning policy; 1.0.0 on crates.io) |
+| 1.1 | 1.1.0 | Speedups after 1.0 | ✅ (`parallel_*` through `join`, idle bitmask, graph resource slots; DECISIONS #48–#50) |
 
 ---
 
@@ -211,6 +212,19 @@ both OSes, nightly fuzz/soak run on schedule; large inputs give errors instead o
 - [x] MSRV and versioning policy in the README (M6d, DECISIONS #44)
 - [x] Publication on crates.io: 1.0.0, docs.rs with all features, a README and `LICENSE` in every
   crate (DECISIONS #47)
+
+## 1.1 — speedups after 1.0 ✅
+
+- [x] `parallel_for`/`parallel_for_chunks`/`parallel_reduce`: the range of chunks is halved
+  recursively through `join` on stack jobs; no allocation per chunk, the same chunk boundaries
+  and in-order `combine` (DECISIONS #48)
+- [x] Sleeping workers in a lock-free bitmask instead of a mutex-guarded list, with a loom model
+  (DECISIONS #49)
+- [x] Graph tasks reach resources by slot indices resolved once per set of types (DECISIONS #50)
+- [x] `Spawner::is_stopped` and the fixes of the 1.0 review (#20)
+
+Results: `parallel_for` over 4096 elements 65.6 → 9.87 µs (rayon 16.9 µs), the near-empty
+50-task graph −22%, `frame_sim` on 7 workers −16% ([perf.md §4b](perf.md)).
 
 ---
 

@@ -119,7 +119,9 @@ impl Resources {
 
     /// Stores a resource; returns the previous value of this type, if there was one.
     pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) -> Option<T> {
-        // Replacing a value keeps its slot (and the stamp): graphs need not resolve again.
+        // Replacing a value keeps its slot (and the stamp): graphs need not resolve again. The
+        // slot's `RwLock` stays too, poisoned or not: poisoning is ignored on every access
+        // (`read_at`/`write_at`, `get_mut`), so it is never observable.
         if let Some(cell) = self.get_mut::<T>() {
             return Some(std::mem::replace(cell, value));
         }

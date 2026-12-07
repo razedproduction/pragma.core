@@ -4,6 +4,19 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-07
+
+Faster `parallel_*` and frame graph, plus the fixes of the 1.0 review. No breaking API changes.
+
+**Behaviour changes to check when upgrading:**
+
+- `PoolStats::executed` no longer counts one task per `parallel_*` chunk: a call over N chunks
+  adds N − 1 (one per queued `join` branch). Dashboards or assertions on "tasks per frame" built
+  on this counter will see lower numbers for the same work.
+- When several chunks of one `parallel_*` call panic, the returned error is always that of the
+  lowest chunk (it used to be whichever finished first).
+- The lowest-indexed sleeping worker is woken first (it used to be the last one to fall asleep).
+
 ### Added
 
 - `pragma_jobs`: `Spawner::is_stopped`, whether the pool's workers have exited for good.
@@ -287,6 +300,7 @@ The first numbered version: before it all crates were 0.0.1, although milestones
 - CI (Windows + Linux), `cargo-deny`, the purity and layer audit, Miri and loom.
 - Documentation: architecture, reliability rules, roadmap, DECISIONS.
 
-[Unreleased]: https://github.com/razedproduction/pragma.core/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/razedproduction/pragma.core/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/razedproduction/pragma.core/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/razedproduction/pragma.core/compare/v0.6.0...v1.0.0
 [0.6.0]: https://github.com/razedproduction/pragma.core/releases/tag/v0.6.0

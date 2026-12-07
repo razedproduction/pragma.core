@@ -28,10 +28,12 @@ components is caught when the graph is built.
 
 ## Status
 
-**1.0.0 — stable.** All milestones M0–M6 are done: the work-stealing job system, the
+**1.1.0 — stable.** All milestones M0–M6 are done: the work-stealing job system, the
 per-frame task graph, async tasks, observability, tuning, the hardening pass (determinism
 suite, benchmark gate and semver checks in CI), the 1.0 API review, complete rustdoc with
 an embedding checklist, and the [MSRV](#msrv-policy) and [versioning](#versioning) policy.
+1.1 makes `parallel_for`/`parallel_reduce` allocation-free and log-depth, and speeds up the
+frame graph (see [Performance](#performance)).
 The public API follows semver: breaking changes happen only in a major release, and every
 change is listed in the [changelog](CHANGELOG.md). See the [roadmap](docs/roadmap.md).
 
@@ -128,7 +130,7 @@ More examples are in the crate docs (`cargo doc --open -p pragma_core`) and in
 
 ```toml
 [dependencies]
-pragma_core = "1.0"
+pragma_core = "1.1"
 ```
 
 Depend on the `pragma_core` facade rather than on the individual `pragma_*` crates (see
@@ -165,7 +167,7 @@ pragma.core follows [SemVer](https://semver.org/); the rules are in
 [docs/reliability.md §8](docs/reliability.md#8-api-stability).
 
 - **Lockstep.** All crates share one version (`version` in `[workspace.package]`, currently
-  1.0.0): the `pragma_core` facade exposes all of them, so separate versions would give users
+  1.1.0): the `pragma_core` facade exposes all of them, so separate versions would give users
   nothing ([DECISIONS #33](DECISIONS.md)). A breaking change in any crate is a breaking
   release of all of them.
 - **Exact internal dependencies.** The crates depend on each other with `=X.Y.Z`, so
