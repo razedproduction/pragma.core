@@ -13,6 +13,19 @@ It is the layer *under* an engine: it owns the threads, schedules the work of a 
 and runs background I/O, so that ECS, rendering, physics and audio can be written on top
 of it without each inventing their own thread pool.
 
+## The pragma ecosystem
+
+pragma.core is the center of the **pragma** ecosystem. Every pragma component is built on
+top of it and owns no threads of its own: components run their work as tasks of the core's
+pool and frame graph, so one engine has one scheduler, and conflicting access between
+components is caught when the graph is built.
+
+| Component | Crate | What it is |
+|---|---|---|
+| **pragma.core** (this repository) | [`pragma_core`](https://crates.io/crates/pragma_core) | Threads, jobs, the frame graph, async tasks |
+| [pragma.component-ecs](https://github.com/razedproduction/pragma.component-ecs) | [`pragma_ecs`](https://crates.io/crates/pragma_ecs) | Entity Component System: systems run as frame-graph tasks |
+| [pragma.component-rhi](https://github.com/razedproduction/pragma.component-rhi) | [`pragma_rhi`](https://crates.io/crates/pragma_rhi) | Render Hardware Interface (Vulkan, D3D12 via wgpu): command buffers recorded as frame-graph tasks |
+
 ## Status
 
 **1.0.0 — stable.** All milestones M0–M6 are done: the work-stealing job system, the
