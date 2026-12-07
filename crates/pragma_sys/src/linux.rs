@@ -39,8 +39,10 @@ pub(crate) fn set_current_thread_name(name: &str) -> Result<(), SysError> {
 
 /// `nice` applies to a thread (tid), not to the whole process; that is how the Linux scheduler works.
 fn tid() -> libc::id_t {
-    // SAFETY: `gettid` has no preconditions.
-    let tid = unsafe { libc::gettid() };
+    // The raw syscall rather than `libc::gettid`: the glibc wrapper exists only since 2.30, and
+    // linking against it would raise the glibc floor above the one of `std` itself.
+    // SAFETY: `SYS_gettid` takes no arguments and has no preconditions.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
     libc::id_t::try_from(tid).unwrap_or(0)
 }
 

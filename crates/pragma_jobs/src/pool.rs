@@ -400,6 +400,11 @@ impl Shared {
         self.shutdown.load(Ordering::SeqCst)
     }
 
+    /// The pool's `Drop` has joined every worker: nothing will run anymore.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
     /// Pushes a detached task if the pool still accepts work; otherwise drops it
     /// (see [`Spawner::spawn_detached`](crate::Spawner::spawn_detached)).
     pub(crate) fn push_detached(self: &Arc<Self>, job: Job, priority: Priority) -> bool {
@@ -619,9 +624,14 @@ where
 }
 
 /// Runs one unit of someone else's work, if there is any (help-while-wait).
-pub(crate) fn help_once(shared: &Arc<Shared>) -> bool {
+///
+/// `background`: whether a worker may pick a `Background` task. Waiting for a `JobHandle` needs
+/// it (the awaited task may itself be a background one, and on a single worker nobody else would
+/// run it). A `scope` wait must not: its tasks are never in the background queue, and a long
+/// bake picked up here would hold the scope, and the frame with it, until the bake ends.
+pub(crate) fn help_once(shared: &Arc<Shared>, background: bool) -> bool {
     if let Some(worker) = current_worker_of(shared) {
-        return worker.run_one();
+        return worker.run_one(background);
     }
     match shared.find_external() {
         Some((job, priority)) => {
@@ -704,8 +714,8 @@ impl WorkerCtx {
     }
 
     /// Search order: for `Frame`, then for `Normal`: own queue -> global queue ->
-    /// steal from a random victim; then `Background` within the limit.
-    fn find(&self) -> Option<Found> {
+    /// steal from a random victim; then, if `background` allows it, `Background` within the limit.
+    fn find(&self, background: bool) -> Option<Found> {
         for lane in Lane::ALL {
             if let Some(job) = self.find_in_lane(lane) {
                 return Some(Found {
@@ -715,7 +725,11 @@ impl WorkerCtx {
                 });
             }
         }
-        self.find_background()
+        if background {
+            self.find_background()
+        } else {
+            None
+        }
     }
 
     fn find_in_lane(&self, lane: Lane) -> Option<Job> {
@@ -796,8 +810,8 @@ impl WorkerCtx {
         }
     }
 
-    fn run_one(&self) -> bool {
-        let Some(found) = self.find() else {
+    fn run_one(&self, background: bool) -> bool {
+        let Some(found) = self.find(background) else {
             return false;
         };
         self.run_found(found);
@@ -838,7 +852,7 @@ impl WorkerCtx {
             } else {
                 break;
             }
-            found = self.find();
+            found = self.find(true);
             if found.is_some() {
                 break;
             }
@@ -910,7 +924,9 @@ impl WorkerCtx {
 
     /// One step of waiting for a stolen `join` branch: help, spin or sleep.
     fn wait_step(&self, latch: &JoinLatch<'_>, backoff: &Backoff) {
-        if self.run_one() {
+        // No background work here: a stolen `join` branch is never in the background queue, and
+        // a long background task would delay the return from `join` (see `help_once`).
+        if self.run_one(false) {
             backoff.reset();
         } else if !backoff.is_completed() {
             backoff.snooze();
@@ -985,7 +1001,7 @@ fn worker_main(shared: Arc<Shared>, index: usize, local: LocalQueues, setup: Thr
         if ctx.shared.policy == ShutdownPolicy::Cancel && ctx.shared.is_shutdown() {
             break;
         }
-        if ctx.run_one() {
+        if ctx.run_one(true) {
             continue;
         }
         let idle = Instant::now();

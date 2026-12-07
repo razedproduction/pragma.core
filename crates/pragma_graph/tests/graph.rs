@@ -413,6 +413,41 @@ fn deep_chain_does_not_grow_the_stack() {
     assert_eq!(count.load(Ordering::Relaxed), 5000);
 }
 
+/// A ladder: every layer has two tasks and each depends on both tasks of the previous layer, so
+/// each layer releases two successors at once (a fork, not a chain). Forking through nested
+/// `join`s alone overflowed the stack here at a few hundred layers.
+#[test]
+fn deep_ladder_does_not_grow_the_stack() {
+    const LAYERS: usize = 2000;
+    let mut g = FrameGraph::builder();
+    let count = Arc::new(AtomicUsize::new(0));
+    for layer in 0..LAYERS {
+        for side in ["a", "b"] {
+            let count = Arc::clone(&count);
+            g.task(
+                format!("{side}{layer}"),
+                |t| {
+                    if layer == 0 {
+                        t
+                    } else {
+                        t.after(format!("a{}", layer - 1))
+                            .after(format!("b{}", layer - 1))
+                    }
+                },
+                move |_| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                },
+            );
+        }
+    }
+    let mut graph = g.build().unwrap();
+    for workers in [1, 4] {
+        count.store(0, Ordering::Relaxed);
+        graph.run(&pool(workers), &mut Resources::new()).unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), LAYERS * 2);
+    }
+}
+
 #[test]
 fn wide_graph_on_one_worker() {
     let mut g = FrameGraph::builder();

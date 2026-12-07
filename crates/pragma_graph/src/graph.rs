@@ -1,8 +1,9 @@
+use std::cell::Cell;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use pragma_jobs::{Priority, ThreadPool};
+use pragma_jobs::{Priority, Scope, ThreadPool};
 use pragma_sync::__private::ArrivalCounter;
 
 use crate::GraphError;
@@ -11,6 +12,40 @@ use crate::plan::{self, Access, Dependency, TaskSpec};
 use crate::resources::{ResourceKey, Resources};
 
 type System = Box<dyn Fn(&TaskContext<'_>) -> Result<(), GraphError> + Send + Sync>;
+
+/// How many `join`s of [`Run::fork`] may nest on one thread's stack. Every fork keeps a `join`
+/// frame until its branches return, and a branch runs the rest of the graph below it, so the
+/// nesting follows the graph's depth. Past this limit ready tasks are spawned into the frame's
+/// scope instead: that allocates, but it holds no frame.
+const MAX_FORK_DEPTH: usize = 32;
+
+thread_local! {
+    /// `join`s of [`Run::fork`] on this thread's stack right now. Per thread, not per call chain:
+    /// a thread waiting in a `join` helps with other tasks on top of the same stack.
+    static FORK_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// One nested fork on this thread's stack; leaves the count as it was, on unwinding too.
+struct ForkDepth;
+
+impl ForkDepth {
+    /// `None`: the limit is reached, do not nest another `join`.
+    fn enter() -> Option<Self> {
+        FORK_DEPTH.with(|depth| {
+            let current = depth.get();
+            (current < MAX_FORK_DEPTH).then(|| {
+                depth.set(current.saturating_add(1));
+                Self
+            })
+        })
+    }
+}
+
+impl Drop for ForkDepth {
+    fn drop(&mut self) {
+        FORK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
 
 /// A task declaration: resource access and explicit order.
 ///
@@ -494,7 +529,7 @@ impl FrameGraph {
         };
         let roots = &self.roots;
         // One scope per frame: the external thread enters the pool once rather than on every `join`.
-        if let Err(e) = pool.scope(|_| run.fork(roots)) {
+        if let Err(e) = pool.scope(|scope| run.fork(roots, scope)) {
             run.record(usize::MAX, e.into());
         }
         match first_error
@@ -529,23 +564,40 @@ impl Run<'_> {
     }
 
     /// Launches ready tasks: half of them here, the other half handed to thieves via `join`
-    /// (`join` does not allocate, unlike `spawn`).
-    fn fork(&self, ready: &[AtomicUsize]) {
+    /// (`join` does not allocate, unlike `spawn`). Too deep in nested forks already, it spawns
+    /// them into the frame's scope instead (see [`MAX_FORK_DEPTH`]).
+    fn fork<'scope>(&'scope self, ready: &[AtomicUsize], scope: Scope<'scope, '_>) {
         match ready {
             [] => {}
-            [one] => self.run_from(one.load(Ordering::Relaxed)),
-            _ => {
+            [one] => self.run_from(one.load(Ordering::Relaxed), scope),
+            [first, rest @ ..] => {
+                let Some(_depth) = ForkDepth::enter() else {
+                    self.spawn_all(rest, scope);
+                    return self.run_from(first.load(Ordering::Relaxed), scope);
+                };
                 let (left, right) = ready.split_at(ready.len() / 2);
-                if let Err(e) = self.pool.join(|| self.fork(left), || self.fork(right)) {
+                let forked = self
+                    .pool
+                    .join(|| self.fork(left, scope), || self.fork(right, scope));
+                if let Err(e) = forked {
                     self.record(usize::MAX, e.into());
                 }
             }
         }
     }
 
+    /// Hands ready tasks to the frame's scope: nobody waits for them on a stack frame, the
+    /// frame's `scope` call does.
+    fn spawn_all<'scope>(&'scope self, ready: &[AtomicUsize], scope: Scope<'scope, '_>) {
+        for slot in ready {
+            let index = slot.load(Ordering::Relaxed);
+            scope.spawn(move || self.run_from(index, scope));
+        }
+    }
+
     /// Runs a task and releases its successors. A chain of single ready successors
     /// is continued in a loop, without growing the stack.
-    fn run_from(&self, mut current: usize) {
+    fn run_from<'scope>(&'scope self, mut current: usize, scope: Scope<'scope, '_>) {
         loop {
             let Some(node) = self.nodes.get(current) else {
                 return;
@@ -569,7 +621,15 @@ impl Run<'_> {
             }
             match node.ready.get(..ready) {
                 Some([one]) => current = one.load(Ordering::Relaxed),
-                Some(many) if !many.is_empty() => return self.fork(many),
+                Some([first, rest @ ..]) => {
+                    if FORK_DEPTH.get() < MAX_FORK_DEPTH {
+                        return self.fork(node.ready.get(..ready).unwrap_or_default(), scope);
+                    }
+                    // Too deep for another `join`: the others go to the scope, this thread
+                    // continues with the first one in the same loop.
+                    self.spawn_all(rest, scope);
+                    current = first.load(Ordering::Relaxed);
+                }
                 _ => return,
             }
         }

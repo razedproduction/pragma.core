@@ -304,6 +304,73 @@ fn background_join_inside_background_with_limit_one() {
     assert_eq!(outer.join().unwrap(), 6);
 }
 
+/// A worker waiting in `scope`/`join` must not pick up a background task: its own subtasks are
+/// never in the background queue, and a long bake would hold the frame until it ends.
+/// `wait` is `scope` or `join`; `first` runs on the waiting worker, `second` on the other one.
+fn background_is_not_taken_while_waiting(
+    wait: impl Fn(&ThreadPool, &(dyn Fn() + Sync), &(dyn Fn() + Sync)) + Send + 'static,
+) {
+    let pool = Arc::new(pool(2));
+    let inner = Arc::clone(&pool);
+    let frame = pool.spawn(Priority::Frame, move || {
+        let started = AtomicUsize::new(0);
+        let ran_during_wait = AtomicUsize::new(0);
+        let bg_ran = Arc::new(AtomicUsize::new(0));
+        let bg = std::sync::Mutex::new(None);
+        wait(
+            &inner,
+            // Runs on this worker: once the other worker is busy in `second`, queue the background task.
+            &|| {
+                while started.load(Ordering::SeqCst) == 0 {
+                    std::thread::yield_now();
+                }
+                let bg_ran = Arc::clone(&bg_ran);
+                *bg.lock().unwrap() = Some(inner.spawn(Priority::Background, move || {
+                    bg_ran.store(1, Ordering::SeqCst);
+                }));
+            },
+            // Stolen by the other worker: keeps it busy, so only the waiting one could take the task.
+            &|| {
+                started.store(1, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + Duration::from_millis(100);
+                while bg_ran.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                // Sampled here, while this worker is still busy: once it is free, it may take
+                // the background task itself, legitimately.
+                ran_during_wait.store(bg_ran.load(Ordering::SeqCst), Ordering::SeqCst);
+            },
+        );
+        (ran_during_wait.into_inner(), bg.into_inner().unwrap())
+    });
+    // No helping from this thread while the frame task runs: if it stole `second`, the other
+    // worker would be free to take the background task, legitimately.
+    while !frame.is_finished() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (ran_during_wait, bg) = frame.join().unwrap();
+    assert_eq!(ran_during_wait, 0, "background task ran inside the wait");
+    bg.unwrap().join().unwrap();
+}
+
+#[test]
+fn scope_wait_does_not_take_background() {
+    background_is_not_taken_while_waiting(|pool, first, second| {
+        pool.scope(|s| {
+            s.spawn(second);
+            first();
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn join_wait_does_not_take_background() {
+    background_is_not_taken_while_waiting(|pool, first, second| {
+        pool.join(first, second).unwrap();
+    });
+}
+
 #[test]
 fn drop_drains_queue_by_default() {
     let done = Arc::new(AtomicUsize::new(0));
