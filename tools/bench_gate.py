@@ -47,6 +47,8 @@ REFERENCES = {
     "spawn/pragma_scope_1000": "spawn/rayon_scope_1000",
     "parallel_for/pragma/1000000": "parallel_for/rayon/1000000",
     "parallel_for/pragma_reduce/1000000": "parallel_for/rayon_reduce/1000000",
+    "parallel_for/pragma/4096": "parallel_for/rayon/4096",
+    "parallel_for/pragma_reduce/4096": "parallel_for/rayon_reduce/4096",
     "frame_graph_50/graph_16": "frame_graph_50/sequential_16",
     "frame_graph_50/graph_4096": "frame_graph_50/sequential_4096",
 }

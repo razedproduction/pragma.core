@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker as Deque};
 use pragma_sync::__private::{
-    Backoff, CachePadded, JoinLatch, Parker, ScopedTask, StackJob, Unparker, join_on_stack,
+    Backoff, CachePadded, IdleSet, JoinLatch, Parker, ScopedTask, StackJob, Unparker, join_on_stack,
 };
 
 use crate::stats::{CounterSet, Counters, PoolStats, counter_set};
@@ -175,10 +175,9 @@ pub(crate) struct Shared {
     participants: Vec<Unparker>,
     /// Local queues for external threads (see [`enter`]). `None` means the slot is taken.
     external_slots: Vec<Mutex<Option<LocalQueues>>>,
-    /// Indices of sleeping workers (a stack: we wake the last one to fall asleep, its cache is warmer).
-    idle: Mutex<Vec<usize>>,
+    /// Sleeping workers, one bit per worker index (DECISIONS #49): lock-free sleep and wakeup.
+    idle: IdleSet,
     // Hot counters, each on its own cache line so they do not interfere with each other.
-    sleeping: CachePadded<AtomicUsize>,
     /// Workers that are awake and looking for work (the spin phase): while there are any, a new
     /// task is picked up without waking sleepers.
     searching: CachePadded<AtomicUsize>,
@@ -352,6 +351,24 @@ impl Drop for WatchGuard {
     }
 }
 
+/// Runs `f` with `priority` as the current task priority (restored afterwards, on unwinding too):
+/// a `parallel_*` chunk sees the same priority whether it runs inline or on a thief.
+pub(crate) fn with_priority<R>(priority: Priority, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Priority>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = CURRENT_PRIORITY.try_with(|p| p.set(self.0));
+        }
+    }
+    let _restore = Restore(
+        CURRENT_PRIORITY
+            .try_with(|p| p.replace(Some(priority)))
+            .ok()
+            .flatten(),
+    );
+    f()
+}
+
 /// Runs a task with the current priority set. A panic that escapes past the task wrapper
 /// (for example from a captured value's destructor) does not kill the thread.
 fn execute(shared: &Shared, job: Job, priority: Priority) {
@@ -443,7 +460,7 @@ impl Shared {
         fence(Ordering::SeqCst);
         // A searching worker will pick the task up itself (and if it falls asleep, it rechecks the
         // queues before parking), so no wakeup system call is needed.
-        if self.sleeping.load(Ordering::SeqCst) == 0 || self.searching.load(Ordering::SeqCst) > 0 {
+        if self.idle.is_empty() || self.searching.load(Ordering::SeqCst) > 0 {
             return;
         }
         self.wake_one();
@@ -455,21 +472,15 @@ impl Shared {
     /// the owner pops the task from its own queue itself, and the sleeper wakes on the next push
     /// or after `PARK_TIMEOUT` (DECISIONS #40). The fence is ~10% of the time of a nested `join`.
     fn notify_one_local(&self) {
-        if self.sleeping.load(Ordering::Relaxed) == 0 || self.searching.load(Ordering::Relaxed) > 0
-        {
+        if self.idle.is_empty_relaxed() || self.searching.load(Ordering::Relaxed) > 0 {
             return;
         }
         self.wake_one();
     }
 
     fn wake_one(&self) {
-        let target = {
-            let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-            let target = idle.pop();
-            self.sleeping.store(idle.len(), Ordering::SeqCst);
-            target
-        };
-        if let Some(unparker) = target.and_then(|i| self.unparkers.get(i)) {
+        // `pop` claims the worker: of several concurrent pushers, only one unparks it.
+        if let Some(unparker) = self.idle.pop().and_then(|i| self.unparkers.get(i)) {
             unparker.unpark();
         }
     }
@@ -482,20 +493,10 @@ impl Shared {
     }
 
     fn wake_all(&self) {
-        {
-            let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-            idle.clear();
-            self.sleeping.store(0, Ordering::SeqCst);
-        }
+        self.idle.clear();
         for unparker in &self.unparkers {
             unparker.unpark();
         }
-    }
-
-    fn unregister_idle(&self, index: usize) {
-        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        idle.retain(|&i| i != index);
-        self.sleeping.store(idle.len(), Ordering::SeqCst);
     }
 
     fn has_visible_work(&self) -> bool {
@@ -887,10 +888,7 @@ impl WorkerCtx {
         // pass the baton to the next worker.
         // The cheap `sleeping` check first: scanning other queues when there is nobody to wake
         // means needless cache misses on the hot path.
-        if found.is_some()
-            && self.shared.sleeping.load(Ordering::SeqCst) > 0
-            && self.shared.has_visible_work()
-        {
+        if found.is_some() && !self.shared.idle.is_empty() && self.shared.has_visible_work() {
             self.shared.notify_one();
         }
         found
@@ -964,15 +962,7 @@ impl WorkerCtx {
 
     fn sleep(&self) {
         let parker = &self.local.parker;
-        {
-            let mut idle = self
-                .shared
-                .idle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            idle.push(self.index);
-            self.shared.sleeping.store(idle.len(), Ordering::SeqCst);
-        }
+        self.shared.idle.insert(self.index);
         // Paired with the `fence` in `Shared::notify_one`.
         fence(Ordering::SeqCst);
         if !self.shared.has_visible_work() && !self.shared.is_shutdown() {
@@ -982,7 +972,9 @@ impl WorkerCtx {
                 counters.parked(parked.elapsed());
             }
         }
-        self.shared.unregister_idle(self.index);
+        // Already gone if a pusher claimed us with `pop`; otherwise (a timeout, a recheck that found
+        // work, shutdown) leave the set ourselves.
+        self.shared.idle.remove(self.index);
     }
 }
 
@@ -1161,8 +1153,7 @@ impl ThreadPool {
             unparkers,
             participants,
             external_slots,
-            idle: Mutex::new(Vec::with_capacity(workers)),
-            sleeping: CachePadded::new(AtomicUsize::new(0)),
+            idle: IdleSet::new(workers),
             searching: CachePadded::new(AtomicUsize::new(0)),
             background_active: CachePadded::new(AtomicUsize::new(0)),
             shutdown: AtomicBool::new(false),

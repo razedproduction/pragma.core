@@ -141,6 +141,52 @@ fn bench_parallel_for(c: &mut Criterion) {
     g.bench_with_input(BenchmarkId::new("rayon_reduce", N), &N, |b, _| {
         b.iter(|| rayon.install(|| data.par_iter().sum::<f32>()));
     });
+
+    // A small slice: `Grain::Auto` gives 64 chunks of 64 elements, so the cost of handing out
+    // chunks dominates (DECISIONS #48). rayon gets the same chunks as the reference.
+    const SMALL: usize = 4096;
+    const SMALL_CHUNK: usize = 64;
+    assert_eq!(Grain::Auto.chunk_size(SMALL), SMALL_CHUNK);
+    let mut small: Vec<f32> = (0..SMALL).map(|i| i as f32).collect();
+    g.throughput(Throughput::Elements(SMALL as u64));
+    g.bench_with_input(BenchmarkId::new("pragma", SMALL), &SMALL, |b, _| {
+        b.iter(|| {
+            pragma
+                .parallel_for(&mut small, Grain::Auto, update)
+                .unwrap()
+        });
+    });
+    g.bench_with_input(BenchmarkId::new("rayon", SMALL), &SMALL, |b, _| {
+        b.iter(|| {
+            rayon.install(|| {
+                small
+                    .par_chunks_mut(SMALL_CHUNK)
+                    .for_each(|c| c.iter_mut().for_each(update));
+            });
+        });
+    });
+    g.bench_with_input(BenchmarkId::new("pragma_reduce", SMALL), &SMALL, |b, _| {
+        b.iter(|| {
+            pragma
+                .parallel_reduce(
+                    &small,
+                    Grain::Auto,
+                    |_, c| c.iter().sum::<f32>(),
+                    |a, b| a + b,
+                )
+                .unwrap()
+        });
+    });
+    g.bench_with_input(BenchmarkId::new("rayon_reduce", SMALL), &SMALL, |b, _| {
+        b.iter(|| {
+            rayon.install(|| {
+                small
+                    .par_chunks(SMALL_CHUNK)
+                    .map(|c| c.iter().sum::<f32>())
+                    .sum::<f32>()
+            })
+        });
+    });
     g.finish();
 }
 

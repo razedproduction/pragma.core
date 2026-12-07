@@ -52,8 +52,9 @@ fn executed_sums_match_started_jobs() {
         pool.join(|| (), || ()).unwrap();
     }
     let after = pool.stats();
-    // 100 spawns + 50 scope tasks + 10 chunks + 20 second `join` branches.
-    assert_eq!(after.executed() - before.executed(), 180);
+    // 100 spawns + 50 scope tasks + 20 second `join` branches + 9 for the 10 chunks of
+    // `parallel_for`: it halves the range through `join`, and each of its 9 `join`s queues a branch.
+    assert_eq!(after.executed() - before.executed(), 179);
     let per_thread: u64 =
         after.workers().iter().map(|w| w.executed()).sum::<u64>() + after.external().executed();
     assert_eq!(per_thread, after.executed());

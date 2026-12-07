@@ -11,7 +11,7 @@
 //! | [`AtomicCounter`] | Task counter of a group; wait for zero while helping to run work |
 //! | [`current_label`] / [`TaskLabel`] | The thread's task label for the panic hook and crash reports |
 //!
-//! Scheduler building blocks (`ArrivalCounter`, `Parker`, `scope`, `join_on_stack`,
+//! Scheduler building blocks (`ArrivalCounter`, `IdleSet`, `Parker`, `scope`, `join_on_stack`,
 //! `run_labeled` and others) live in the hidden module `__private`: `pragma_jobs` uses them, they
 //! change together with it and are **not covered by semver guarantees** (DECISIONS #42).
 //!
@@ -42,6 +42,7 @@
 mod arrival;
 mod counter;
 mod error;
+mod idle;
 mod join;
 mod label;
 mod latch;
@@ -60,6 +61,7 @@ pub use latch::CountLatch;
 #[doc(hidden)]
 pub mod __private {
     pub use crate::arrival::ArrivalCounter;
+    pub use crate::idle::IdleSet;
     pub use crate::join::{JoinLatch, NO_OWNER, StackJob, join_on_stack};
     pub use crate::label::run_labeled;
     pub use crate::parker::{Parker, Unparker};

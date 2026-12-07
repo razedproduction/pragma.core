@@ -54,6 +54,8 @@ use crate::resources::{Borrow, Res, ResMut, Resources};
 pub struct TaskContext<'a> {
     pub(crate) name: &'a str,
     pub(crate) access: &'a [Access],
+    /// The `Resources` slot of each `access` entry (resolved by `FrameGraph::run`).
+    pub(crate) slots: &'a [usize],
     pub(crate) pool: &'a ThreadPool,
     pub(crate) resources: &'a Resources,
 }
@@ -81,35 +83,34 @@ impl<'a> TaskContext<'a> {
 
     /// A resource for reading (declared via `reads` or `writes`).
     pub fn read<T: 'static>(&self) -> Result<Res<'a, T>, GraphError> {
-        self.check::<T>(false)?;
+        let slot = self.slot::<T>(false)?;
         self.resources
-            .read::<T>()
+            .read_at::<T>(slot)
             .map_err(|b| self.borrow_error::<T>(b))
     }
 
     /// A resource for writing (declared via `writes`).
     pub fn write<T: 'static>(&self) -> Result<ResMut<'a, T>, GraphError> {
-        self.check::<T>(true)?;
+        let slot = self.slot::<T>(true)?;
         self.resources
-            .write::<T>()
+            .write_at::<T>(slot)
             .map_err(|b| self.borrow_error::<T>(b))
     }
 
-    fn check<T: 'static>(&self, write: bool) -> Result<(), GraphError> {
+    /// The slot of `T` if the task declared the access: a scan of the task's few declarations
+    /// instead of a `HashMap` lookup (DECISIONS #50).
+    fn slot<T: 'static>(&self, write: bool) -> Result<usize, GraphError> {
         let id = std::any::TypeId::of::<T>();
-        let declared = self
-            .access
+        self.access
             .iter()
-            .any(|a| a.key.id == id && (a.write || !write));
-        if declared {
-            Ok(())
-        } else {
-            Err(GraphError::UndeclaredAccess {
+            .zip(self.slots)
+            .find(|(a, _)| a.key.id == id && (a.write || !write))
+            .map(|(_, &slot)| slot)
+            .ok_or_else(|| GraphError::UndeclaredAccess {
                 task: self.name.to_owned(),
                 resource: type_name::<T>().to_owned(),
                 access: if write { "write" } else { "read" },
             })
-        }
     }
 
     fn borrow_error<T: 'static>(&self, borrow: Borrow) -> GraphError {

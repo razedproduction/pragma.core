@@ -1,10 +1,13 @@
+use std::cell::Cell;
 use std::marker::PhantomData;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pragma_sync::__private::{StackSlot, TaskScope};
 
-use crate::pool::{Job, Shared, enter, help_once, inherited_priority, join_as_participant};
+use crate::pool::{
+    Job, Shared, enter, help_once, inherited_priority, join_as_participant, with_priority,
+};
 use crate::{Grain, JobError, Priority, ThreadPool};
 
 /// The outcome of the two `join` branches: a panic of `a` takes precedence; `b` without a result was cancelled.
@@ -32,6 +35,146 @@ macro_rules! observe {
         #[cfg(feature = "puffin")]
         puffin::profile_scope!($op);
     };
+}
+
+/// How many `parallel_*` splits (nested `join`s) may sit on one thread's stack. Every split level
+/// keeps a `join` frame until both halves return, and a thread waiting in a `join` runs other work
+/// on top of the same stack, so the nesting adds up across `parallel_*` calls inside each other.
+/// Past this limit the remaining chunks of a range are spawned into a scope instead: that
+/// allocates, but holds no further frames. `Grain::Auto` needs at most 7 levels (128 chunks).
+const MAX_SPLIT_DEPTH: usize = 32;
+
+thread_local! {
+    /// `parallel_*` split levels on this thread's stack right now.
+    static SPLIT_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// One split level on this thread's stack; restores the count on unwinding too.
+struct SplitDepth;
+
+impl SplitDepth {
+    /// `None`: the limit is reached, do not nest another `join`.
+    fn enter() -> Option<Self> {
+        SPLIT_DEPTH
+            .try_with(|depth| {
+                let current = depth.get();
+                (current < MAX_SPLIT_DEPTH).then(|| {
+                    depth.set(current.saturating_add(1));
+                    Self
+                })
+            })
+            .ok()
+            .flatten()
+    }
+}
+
+impl Drop for SplitDepth {
+    fn drop(&mut self) {
+        let _ = SPLIT_DEPTH.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// One `parallel_*` call: the range of chunks is halved recursively through `join` (stack jobs,
+/// DECISIONS #30, #48), so splitting allocates nothing per chunk and reaches the workers in
+/// log-depth. The chunk boundaries are those of `chunks_mut(size)`: a split point is always a
+/// multiple of `size` from the start of the slice.
+struct Split<'a, F> {
+    pool: &'a ThreadPool,
+    /// The chunk task name (labels, watchdog, `JobError::Panicked`).
+    name: &'static str,
+    size: usize,
+    /// The priority every chunk runs with, as with `scope` (inherited from the caller).
+    priority: Priority,
+    f: &'a F,
+    /// The error of the chunk with the lowest offset.
+    first_error: Mutex<Option<(usize, JobError)>>,
+}
+
+impl<F> Split<'_, F> {
+    fn record(&self, offset: usize, error: JobError) {
+        let mut slot = self
+            .first_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.as_ref().is_none_or(|(prev, _)| offset < *prev) {
+            *slot = Some((offset, error));
+        }
+    }
+
+    fn into_result(self) -> Result<(), JobError> {
+        self.first_error
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map_or(Ok(()), |(_, error)| Err(error))
+    }
+
+    /// Processes `items` (whose first element has index `offset`): one chunk here, more split
+    /// in two halves, the second offered to thieves.
+    fn run<T>(&self, items: &mut [T], offset: usize)
+    where
+        T: Send,
+        F: Fn(usize, &mut [T]) + Sync,
+    {
+        let chunks = items.len().div_ceil(self.size);
+        if chunks <= 1 {
+            if !items.is_empty() {
+                self.chunk(offset, items);
+            }
+            return;
+        }
+        let Some(_depth) = SplitDepth::enter() else {
+            return self.spawn_chunks(items, offset);
+        };
+        let mid = (chunks / 2).saturating_mul(self.size);
+        let Some((left, right)) = items.split_at_mut_checked(mid) else {
+            return self.spawn_chunks(items, offset);
+        };
+        let right_offset = offset.saturating_add(mid);
+        let halves = self
+            .pool
+            .join(|| self.run(left, offset), || self.run(right, right_offset));
+        // A chunk catches its own panic, so this is only a `b` cancelled by a pool shutdown.
+        if let Err(error) = halves {
+            self.record(right_offset, error);
+        }
+    }
+
+    /// Runs one chunk with the call's priority and label; a panic is recorded, not propagated.
+    fn chunk<T>(&self, offset: usize, chunk: &mut [T])
+    where
+        F: Fn(usize, &mut [T]),
+    {
+        let f = self.f;
+        let labeled = || {
+            with_priority(self.priority, || {
+                crate::labeled("scope", self.name, || f(offset, chunk));
+            });
+        };
+        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(labeled)) {
+            self.record(offset, JobError::panicked(self.name, &*payload));
+        }
+    }
+
+    /// The fallback past [`MAX_SPLIT_DEPTH`]: every chunk of `items` is a scope task.
+    fn spawn_chunks<T>(&self, items: &mut [T], offset: usize)
+    where
+        T: Send,
+        F: Fn(usize, &mut [T]) + Sync,
+    {
+        let f = self.f;
+        let (name, size) = (self.name, self.size);
+        let spawned = self.pool.scope_named(name, move |s| {
+            let mut start = offset;
+            for chunk in items.chunks_mut(size) {
+                let at = start;
+                start = start.saturating_add(chunk.len());
+                s.spawn_named(name, move || f(at, chunk));
+            }
+        });
+        if let Err(error) = spawned {
+            self.record(offset, error);
+        }
+    }
 }
 
 /// Scope data: everything is borrowed from `scope_named`, so the scope neither allocates nor
@@ -341,16 +484,34 @@ impl ThreadPool {
         F: Fn(usize, &mut [T]) + Sync,
     {
         observe!(self, "parallel_for");
-        let chunks = items.chunks_mut(grain.chunk_size(items.len()));
-        let f = &f;
-        self.scope_named("parallel_for", move |s| {
-            let mut offset = 0_usize;
-            for chunk in chunks {
-                let start = offset;
-                offset = offset.saturating_add(chunk.len());
-                s.spawn_named("parallel_for chunk", move || f(start, chunk));
-            }
-        })
+        let size = grain.chunk_size(items.len());
+        self.split("parallel_for chunk", items, size, &f)
+    }
+
+    /// Runs `f` over the chunks of `items` of `size` elements (see [`Split`]); the first error is
+    /// that of the chunk with the lowest offset, reported after every chunk has finished.
+    fn split<T, F>(
+        &self,
+        name: &'static str,
+        items: &mut [T],
+        size: usize,
+        f: &F,
+    ) -> Result<(), JobError>
+    where
+        T: Send,
+        F: Fn(usize, &mut [T]) + Sync,
+    {
+        let split = Split {
+            pool: self,
+            name,
+            size,
+            priority: inherited_priority(),
+            f,
+            first_error: Mutex::new(None),
+        };
+        // Enter the pool once: the `join`s of the split then take the participant's hot path.
+        enter(&self.shared, || split.run(items, 0));
+        split.into_result()
     }
 
     /// Deterministic reduction: `map` computes the partial result of each chunk
@@ -392,18 +553,23 @@ impl ThreadPool {
         let size = grain.chunk_size(items.len());
         let mut parts: Vec<Option<R>> = Vec::new();
         parts.resize_with(items.len().div_ceil(size), || None);
-        let work = items.chunks(size).zip(parts.iter_mut());
+        // One slot per chunk, split with a chunk size of 1: slot `i` gets the result of chunk `i`.
         let map = &map;
-        self.scope_named("parallel_reduce", move |s| {
-            let mut offset = 0_usize;
-            for (chunk, slot) in work {
-                let start = offset;
-                offset = offset.saturating_add(chunk.len());
-                s.spawn_named("parallel_reduce chunk", move || {
-                    *slot = Some(map(start, chunk));
-                });
-            }
-        })?;
+        let len = items.len();
+        self.split(
+            "parallel_reduce chunk",
+            &mut parts,
+            1,
+            &|index, slots: &mut [Option<R>]| {
+                for (i, slot) in slots.iter_mut().enumerate() {
+                    let start = index.saturating_add(i).saturating_mul(size);
+                    let end = start.saturating_add(size).min(len);
+                    if let Some(chunk) = items.get(start..end) {
+                        *slot = Some(map(start, chunk));
+                    }
+                }
+            },
+        )?;
         let mut acc: Option<R> = None;
         for part in parts {
             let part = part.ok_or_else(|| JobError::cancelled("parallel_reduce chunk"))?;
@@ -413,5 +579,52 @@ impl ThreadPool {
             });
         }
         Ok(acc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PoolConfig;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Near the split-depth limit the remaining chunks go through a scope: same chunks, same
+    /// results, same error reporting.
+    #[test]
+    fn split_falls_back_to_scope_tasks_at_the_depth_limit() {
+        let pool = ThreadPool::new(PoolConfig::default().with_workers(2)).unwrap();
+        for preset in [MAX_SPLIT_DEPTH - 1, MAX_SPLIT_DEPTH] {
+            SPLIT_DEPTH.with(|d| d.set(preset));
+            let calls = AtomicUsize::new(0);
+            let mut v: Vec<usize> = vec![0; 100];
+            pool.parallel_for_chunks(&mut v, Grain::Fixed(7), |offset, chunk| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                for (i, x) in chunk.iter_mut().enumerate() {
+                    *x = offset + i;
+                }
+            })
+            .unwrap();
+            assert_eq!(calls.into_inner(), 15);
+            assert!(v.iter().enumerate().all(|(i, &x)| i == x));
+
+            let sum = pool
+                .parallel_reduce(
+                    &v,
+                    Grain::Fixed(9),
+                    |_, c| c.iter().sum::<usize>(),
+                    |a, b| a + b,
+                )
+                .unwrap();
+            assert_eq!(sum, Some(99 * 100 / 2));
+
+            let err = pool
+                .parallel_for(&mut v, Grain::Fixed(10), |x| assert!(*x != 55, "bad"))
+                .unwrap_err();
+            assert!(
+                matches!(err, JobError::Panicked { ref job, .. } if job == "parallel_for chunk")
+            );
+            assert_eq!(SPLIT_DEPTH.with(Cell::get), preset);
+        }
+        SPLIT_DEPTH.with(|d| d.set(0));
     }
 }

@@ -81,6 +81,41 @@ fib(20) is ~1.8× rayon (was ~2×, with ~1% headroom to the target). The 50-task
 `parallel_for`/`parallel_reduce` and `frame_sim` on 1/4/7 workers are unchanged beyond noise,
 and the `frame_sim` hash matched in all runs.
 
+## 4b. 1.1: `parallel_*` through `join`, idle bitmask, resource slots (DECISIONS #48–#50)
+
+`tools/bench_gate.py` on the FX-8350 (8 workers), interleaved A/B; best criterion median across
+rounds. Run 1: `main` (3db4846) ↔ the branch, 3 rounds (largest reference shift 3.2%); the
+`main` side was built with the branch's `benches/jobs.rs` so that the new 4096-element benches
+have a baseline.
+
+| Measurement | `main` | branch | change | rayon |
+|---|---|---|---|---|
+| `parallel_for` 4096 (64 chunks of 64) | 65.6 µs | **9.87 µs** | 6.6× faster | 16.9 µs |
+| `parallel_reduce` 4096 | 64.8 µs | **9.76 µs** | 6.6× faster | 15.5 µs |
+| `parallel_for` 10⁶ | 460.6 µs | 453.8 µs | −1.5% (noise) | 470.7 µs |
+| `parallel_reduce` 10⁶ | 193.2 µs | 180.9 µs | −6.4% | 225.9 µs |
+| 50-task graph, near-empty | 9.84 µs | **7.70 µs** | −22% | — |
+| 50-task graph, 4096 elements | 284.3 µs | 284.0 µs | noise | — |
+| `frame_sim` 1 worker, ms/tick | 5.77 | 5.30 | −8% | — |
+| `frame_sim` 7 workers, ms/tick | 2.16 | **1.81** | −16% | — |
+| fib(20), nested `join` | 173.4 µs | 177.4 µs | +2% (noise) | 98.5 µs |
+| single `join` | 240.3 ns | 239.8 ns | noise | 1.52 µs |
+| `scope` of 1000 tasks | 1.002 ms | 1.010 ms | noise (rayon +3.2%) | 0.995 ms |
+
+Run 2 isolates the idle bitmask (#49): the branch with `pool.rs` of `main` ↔ the branch, 2 rounds
+(largest reference shift 4.1%). Only the near-empty graph moves beyond noise: 8.35 → 7.63 µs
+(−8.6%, its sequential reference 0.998); `parallel_*`, `join`, `scope` and `frame_sim` are within
+±2.5%. So of the graph's −22%, about −9% is the bitmask and the rest (~−15%) the slot indices
+(#50); the `parallel_*` and `frame_sim` gains come from #48 (the simulation runs `parallel_for`
+inside graph tasks). The bitmask has no measurable effect on the other benches on this machine;
+it removes the lock from the sleep/wake path, which matters most under bursts of pushes with many
+sleeping workers.
+
+Why 4096 was so slow: the calling thread spawned 64 tasks one by one (a `Box` and a fenced push
+each) while the workers took them from one queue; with `join` the halves spread in 6 steps and
+the chunks stay in the callers' stacks. The `frame_sim` hash and the determinism suite
+(`--suite --ticks 200`, 60 runs) matched in every run.
+
 ## 5. What we tried and rejected
 
 | Experiment (fib(20)) | Result | Conclusion |

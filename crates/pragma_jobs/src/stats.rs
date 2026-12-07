@@ -91,6 +91,8 @@ pub struct ThreadStats {
 
 impl ThreadStats {
     /// How many tasks the thread took for execution (its own, from global queues, and stolen).
+    /// A `join` counts its queued second branch; a `parallel_*` call counts one such branch per
+    /// split, i.e. chunks − 1.
     #[must_use]
     pub fn executed(&self) -> u64 {
         self.executed
@@ -157,7 +159,9 @@ impl ThreadStats {
 /// let after = pool.stats();
 ///
 /// let tasks = after.executed() - before.executed();
-/// assert!(tasks >= 8); // 8 chunks (+ the scope bookkeeping, if any)
+/// // 8 chunks: `parallel_for` halves the range through `join`, and each of its 7 `join`s
+/// // queues one branch (the halves run in place).
+/// assert_eq!(tasks, 7);
 /// for (i, (now, then)) in after.workers().iter().zip(before.workers()).enumerate() {
 ///     let busy = now.executed() - then.executed();
 ///     let idle = now.idle() - then.idle();

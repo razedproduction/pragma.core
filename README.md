@@ -193,10 +193,11 @@ rounds. Full method and numbers are in [docs/perf.md](docs/perf.md).
 |---|---|---|
 | single `join` | 284…288 ns | 1.47…1.51 µs |
 | fib(20), ~11k nested `join` | 197…200 µs | 99…108 µs |
-| `parallel_for`, 10⁶ elements | 454…478 µs | 477…508 µs |
-| `parallel_reduce`, 10⁶ elements | 198…214 µs | 230…282 µs |
-| frame graph, 50 near-empty tasks | 8.3…8.4 µs per frame | — |
-| `frame_sim`, 100k entities | ~5 ms/tick on 1 worker, ~2 ms on 11 | — |
+| `parallel_for`, 10⁶ elements | 454…478 µs | 471…508 µs |
+| `parallel_for`, 4096 elements | 9.9 µs | 16.9 µs |
+| `parallel_reduce`, 10⁶ elements | 181…214 µs | 226…282 µs |
+| frame graph, 50 near-empty tasks | 7.7 µs per frame | — |
+| `frame_sim`, 100k entities | ~5.3 ms/tick on 1 worker, ~1.8 ms on 7 | — |
 
 Nested fork-join is the one place where rayon is still ahead (about 2×). A CI gate fails any PR
 that regresses a benchmark by more than 10% beyond runner noise.
