@@ -270,3 +270,7 @@ The first numbered version: before it all crates were 0.0.1, although milestones
 - `pragma_jobs`: `PoolConfig` with validation, `JobsError`.
 - CI (Windows + Linux), `cargo-deny`, the purity and layer audit, Miri and loom.
 - Documentation: architecture, reliability rules, roadmap, DECISIONS.
+
+[Unreleased]: https://github.com/razedproduction/pragma.core/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/razedproduction/pragma.core/compare/v0.6.0...v1.0.0
+[0.6.0]: https://github.com/razedproduction/pragma.core/releases/tag/v0.6.0

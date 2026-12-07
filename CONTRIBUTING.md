@@ -6,7 +6,16 @@
 cargo fmt --all
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
+cargo doc --workspace --no-deps --all-features
 python tools/audit_workspace.py .
+```
+
+CI also runs, and you may want to locally when touching features or dependencies:
+
+```bash
+cargo hack clippy --workspace --each-feature --no-dev-deps -- -D warnings
+cargo +1.88 check --workspace --all-features   # MSRV
+cargo deny check
 ```
 
 If `pragma_sync` changed, also:
@@ -52,3 +61,9 @@ A new crate or module is considered done when it has:
 
 [Conventional Commits](https://www.conventionalcommits.org/): `feat(jobs): ...`, `fix(sync): ...`,
 `docs: ...`, `ci: ...`, `refactor(graph): ...`. A breaking change is `feat(jobs)!: ...` plus an entry in `CHANGELOG.md`.
+
+Notable changes go under `## [Unreleased]` in `CHANGELOG.md` in the same PR.
+
+## Security
+
+Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).

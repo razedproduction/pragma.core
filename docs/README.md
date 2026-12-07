@@ -9,3 +9,4 @@
 | [roadmap.md](roadmap.md) | Milestones M0–M6 up to v1.0, with tasks and acceptance criteria |
 | [../DECISIONS.md](../DECISIONS.md) | ADR log: decisions taken and their reasons |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | How to contribute, the module contract, the PR checklist |
+| [../SECURITY.md](../SECURITY.md) | Supported versions, how to report a vulnerability |
