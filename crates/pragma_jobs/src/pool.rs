@@ -631,7 +631,11 @@ where
 /// bake picked up here would hold the scope, and the frame with it, until the bake ends.
 pub(crate) fn help_once(shared: &Arc<Shared>, background: bool) -> bool {
     if let Some(worker) = current_worker_of(shared) {
-        return worker.run_one(background);
+        return if background {
+            worker.run_one()
+        } else {
+            worker.run_one_foreground()
+        };
     }
     match shared.find_external() {
         Some((job, priority)) => {
@@ -714,8 +718,8 @@ impl WorkerCtx {
     }
 
     /// Search order: for `Frame`, then for `Normal`: own queue -> global queue ->
-    /// steal from a random victim; then, if `background` allows it, `Background` within the limit.
-    fn find(&self, background: bool) -> Option<Found> {
+    /// steal from a random victim; then `Background` within the limit.
+    fn find(&self) -> Option<Found> {
         for lane in Lane::ALL {
             if let Some(job) = self.find_in_lane(lane) {
                 return Some(Found {
@@ -725,11 +729,23 @@ impl WorkerCtx {
                 });
             }
         }
-        if background {
-            self.find_background()
-        } else {
-            None
+        self.find_background()
+    }
+
+    /// Like [`find`](Self::find), without `Background` (see [`help_once`]). A separate copy
+    /// rather than a flag on `find`, so the worker's hot loop keeps its code: with a flag there,
+    /// `spawn/pragma_scope_1000` was 12-21% slower on the Linux bench gate.
+    fn find_foreground(&self) -> Option<Found> {
+        for lane in Lane::ALL {
+            if let Some(job) = self.find_in_lane(lane) {
+                return Some(Found {
+                    job,
+                    priority: lane.priority(),
+                    background_slot: false,
+                });
+            }
         }
+        None
     }
 
     fn find_in_lane(&self, lane: Lane) -> Option<Job> {
@@ -810,8 +826,17 @@ impl WorkerCtx {
         }
     }
 
-    fn run_one(&self, background: bool) -> bool {
-        let Some(found) = self.find(background) else {
+    fn run_one(&self) -> bool {
+        let Some(found) = self.find() else {
+            return false;
+        };
+        self.run_found(found);
+        true
+    }
+
+    /// Like [`run_one`](Self::run_one), without `Background` (see [`help_once`]).
+    fn run_one_foreground(&self) -> bool {
+        let Some(found) = self.find_foreground() else {
             return false;
         };
         self.run_found(found);
@@ -852,7 +877,7 @@ impl WorkerCtx {
             } else {
                 break;
             }
-            found = self.find(true);
+            found = self.find();
             if found.is_some() {
                 break;
             }
@@ -926,7 +951,7 @@ impl WorkerCtx {
     fn wait_step(&self, latch: &JoinLatch<'_>, backoff: &Backoff) {
         // No background work here: a stolen `join` branch is never in the background queue, and
         // a long background task would delay the return from `join` (see `help_once`).
-        if self.run_one(false) {
+        if self.run_one_foreground() {
             backoff.reset();
         } else if !backoff.is_completed() {
             backoff.snooze();
@@ -1001,7 +1026,7 @@ fn worker_main(shared: Arc<Shared>, index: usize, local: LocalQueues, setup: Thr
         if ctx.shared.policy == ShutdownPolicy::Cancel && ctx.shared.is_shutdown() {
             break;
         }
-        if ctx.run_one(true) {
+        if ctx.run_one() {
             continue;
         }
         let idle = Instant::now();
